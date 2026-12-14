@@ -36,6 +36,9 @@ const (
 var (
 	ErrMissingAPIKey         = errors.New("wallet: API key is required")
 	ErrMissingBaseURL        = errors.New("wallet: base URL is required")
+	ErrInvalidBaseURL        = errors.New("wallet: base URL must be an absolute http(s) URL without a query string")
+	ErrInsecureBaseURL       = errors.New("wallet: base URL must use https (or AllowHTTPLocalhost for loopback http)")
+	ErrRedirectNotAllowed    = errors.New("wallet: HTTP redirect is not allowed")
 	ErrMissingIdempotencyKey = errors.New("wallet: Idempotency-Key is required")
 	ErrMissingWalletID       = errors.New("wallet: wallet id is required")
 	ErrWaitTimeout           = errors.New("wallet: wait for deployment timed out")

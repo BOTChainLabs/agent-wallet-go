@@ -41,7 +41,7 @@ created, err := client.CreateWallet(ctx, wallet.CreateWalletInput{
 })
 ```
 
-Write operations (create / self-funded deploy / allowlist / transfer) **must** include an idempotency key. If omitted, the SDK errors locally and **does not** generate one silently.
+Write operations that create side effects with ambiguous retry semantics (create / self-funded deploy / **add** allowlist / transfer) **must** include an idempotency key. If omitted, the SDK errors locally and **does not** generate one silently. `RemoveAllowlist` is exempt: it has no idempotency-key parameter; repeating DELETE on an already-`REVOKED` entry still returns 200 (natural idempotency by `entry_id` + target status).
 
 ### Self-funded deploy
 
@@ -102,6 +102,9 @@ Out of scope: platform-sponsored `provision` / `POST .../deploy`, and the six Ag
 ## Security
 
 - Keep `WALLET_API_KEY` in backend env / a secret store — never in browsers or mobile apps.
+- `BaseURL` must be absolute `https://`. Local `http://` is only allowed with `AllowHTTPLocalhost` on loopback hosts (`localhost` / `127.0.0.0/8` / `::1`).
+- The default HTTP client refuses redirects so `X-API-Key` is not forwarded to a next hop. Injected `HTTPClient` implementations must enforce the same policy.
+- `CreateWalletInput` does not expose `callback_url`; external projects must omit that field server-side as well.
 - The example uses `.env` (gitignored); `.env.example` has variable names only.
 - API Keys are not written to logs by default.
 

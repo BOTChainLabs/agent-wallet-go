@@ -42,19 +42,26 @@ const (
 
 // Config configures the Wallet HTTP client.
 type Config struct {
-	BaseURL        string
-	APIKey         string
-	HTTPClient     HTTPDoer
+	BaseURL string
+	APIKey  string
+	// HTTPClient overrides the default transport. When nil, New installs an
+	// *http.Client that refuses redirects (CheckRedirect). A custom HTTPDoer
+	// must enforce the same redirect policy; the SDK cannot stop a custom
+	// Doer from forwarding X-API-Key to a redirect hop.
+	HTTPClient HTTPDoer
 	DefaultTimeout time.Duration
+	// AllowHTTPLocalhost permits http:// only for localhost / loopback hosts.
+	// Production BaseURL must be absolute https://.
+	AllowHTTPLocalhost bool
 }
 
 // CreateWalletInput is the body for POST /v1/wallets.
 // IdempotencyKey is required (header); SDK never invents one.
+// External projects must not send callback_url; the field is not exposed.
 type CreateWalletInput struct {
 	ExternalAgentID string
 	ChainID         int64
 	IdentityID      string
-	CallbackURL     string
 	IdempotencyKey  string
 }
 
@@ -223,7 +230,6 @@ type createWalletRequestBody struct {
 	ExternalAgentID string `json:"external_agent_id"`
 	ChainID         int64  `json:"chain_id"`
 	IdentityID      string `json:"identity_id,omitempty"`
-	CallbackURL     string `json:"callback_url,omitempty"`
 	IdempotencyKey  string `json:"idempotency_key,omitempty"`
 }
 

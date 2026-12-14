@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Remove public `CallbackURL` from create-wallet input (external projects must not set `callback_url`).
+- Require absolute HTTPS `BaseURL`; opt-in `AllowHTTPLocalhost` for loopback HTTP only.
+- Reject `BaseURL` values that include a query string (path join would otherwise absorb `/v1/...` into the query).
+- Default `http.Client` sets `CheckRedirect` to block credential-forwarding redirects (`ErrRedirectNotAllowed`).
+
 ## 0.1.0
 
 - Initial server-side Wallet SDK aligned with OpenAPI `wallet-external.v1` `0.1.0`.
@@ -10,5 +17,3 @@
 - Example: `examples/self_funded_deploy` for chain 968 with stable default external id / idempotency keys for resume.
 - Example resumes in-flight deploy on `DEPLOYMENT_IN_PROGRESS` via same deploy idempotency key; helper `IsDeploymentInProgress`.
 - Example treats `WALLET_ALREADY_DEPLOYED` on quote as create-snapshot lag (re-get wallet); helpers `IsWalletAlreadyDeployed`; quote retries are looped with ctx-aware sleep.
-
-## Unreleased

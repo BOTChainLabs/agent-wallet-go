@@ -16,13 +16,79 @@ import (
 	"github.com/BOTChainLabs/agent-wallet-go/wallet"
 )
 
+func testConfig(baseURL, apiKey string) wallet.Config {
+	return wallet.Config{BaseURL: baseURL, APIKey: apiKey, AllowHTTPLocalhost: true}
+}
+
 func TestNewRequiresConfig(t *testing.T) {
 	t.Parallel()
 	if _, err := wallet.New(wallet.Config{}); !errors.Is(err, wallet.ErrMissingBaseURL) {
 		t.Fatalf("expected ErrMissingBaseURL, got %v", err)
 	}
-	if _, err := wallet.New(wallet.Config{BaseURL: "https://example"}); !errors.Is(err, wallet.ErrMissingAPIKey) {
+	if _, err := wallet.New(wallet.Config{BaseURL: "https://example.com"}); !errors.Is(err, wallet.ErrMissingAPIKey) {
 		t.Fatalf("expected ErrMissingAPIKey, got %v", err)
+	}
+}
+
+func TestNewBaseURLTransportPolicy(t *testing.T) {
+	t.Parallel()
+	if _, err := wallet.New(wallet.Config{BaseURL: "not-a-url", APIKey: "k"}); !errors.Is(err, wallet.ErrInvalidBaseURL) {
+		t.Fatalf("relative: got %v", err)
+	}
+	if _, err := wallet.New(wallet.Config{BaseURL: "https://wallet.example/gateway?env=prod", APIKey: "k"}); !errors.Is(err, wallet.ErrInvalidBaseURL) {
+		t.Fatalf("query string: got %v", err)
+	}
+	if _, err := wallet.New(wallet.Config{BaseURL: "https://wallet.example/gateway?", APIKey: "k"}); !errors.Is(err, wallet.ErrInvalidBaseURL) {
+		t.Fatalf("empty query: got %v", err)
+	}
+	if _, err := wallet.New(wallet.Config{BaseURL: "http://wallet.example", APIKey: "k"}); !errors.Is(err, wallet.ErrInsecureBaseURL) {
+		t.Fatalf("plain remote http: got %v", err)
+	}
+	if _, err := wallet.New(wallet.Config{BaseURL: "http://127.0.0.1:8085", APIKey: "k"}); !errors.Is(err, wallet.ErrInsecureBaseURL) {
+		t.Fatalf("loopback http without flag: got %v", err)
+	}
+	if _, err := wallet.New(wallet.Config{
+		BaseURL: "http://127.0.0.1:8085", APIKey: "k", AllowHTTPLocalhost: true,
+	}); err != nil {
+		t.Fatalf("loopback http with flag: %v", err)
+	}
+	if _, err := wallet.New(wallet.Config{
+		BaseURL: "http://localhost:8085", APIKey: "k", AllowHTTPLocalhost: true,
+	}); err != nil {
+		t.Fatalf("localhost http with flag: %v", err)
+	}
+	if _, err := wallet.New(wallet.Config{BaseURL: "https://wallet-api.example", APIKey: "k"}); err != nil {
+		t.Fatalf("https: %v", err)
+	}
+}
+
+func TestRedirectBlockedBeforeNextHop(t *testing.T) {
+	t.Parallel()
+	var hop2Hits atomic.Int32
+	hop2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hop2Hits.Add(1)
+		if r.Header.Get("X-API-Key") != "" {
+			t.Errorf("redirect hop must not receive X-API-Key")
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(hop2.Close)
+
+	hop1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, hop2.URL+"/v1/wallets/wlt_1", http.StatusFound)
+	}))
+	t.Cleanup(hop1.Close)
+
+	c, err := wallet.New(testConfig(hop1.URL, "secret-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.GetWallet(context.Background(), "wlt_1")
+	if !errors.Is(err, wallet.ErrRedirectNotAllowed) {
+		t.Fatalf("got %v, want ErrRedirectNotAllowed", err)
+	}
+	if hop2Hits.Load() != 0 {
+		t.Fatalf("redirect hop received %d requests", hop2Hits.Load())
 	}
 }
 
@@ -42,6 +108,9 @@ func TestCreateWalletSuccessAndReplay(t *testing.T) {
 		_ = json.Unmarshal(body, &req)
 		if req["external_agent_id"] != "agent_1" || int64(req["chain_id"].(float64)) != 968 {
 			t.Fatalf("bad body: %s", body)
+		}
+		if _, ok := req["callback_url"]; ok {
+			t.Fatalf("callback_url must not be sent: %s", body)
 		}
 		status := http.StatusAccepted
 		replayed := false
@@ -66,7 +135,7 @@ func TestCreateWalletSuccessAndReplay(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	c, err := wallet.New(wallet.Config{BaseURL: srv.URL, APIKey: "test-key"})
+	c, err := wallet.New(testConfig(srv.URL, "test-key"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -91,7 +160,7 @@ func TestCreateWalletSuccessAndReplay(t *testing.T) {
 
 func TestCreateWalletRequiresIdempotencyKey(t *testing.T) {
 	t.Parallel()
-	c, err := wallet.New(wallet.Config{BaseURL: "https://example", APIKey: "k"})
+	c, err := wallet.New(wallet.Config{BaseURL: "https://example.com", APIKey: "k"})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -138,7 +207,7 @@ func TestGetWalletAndQuote(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
-	c, err := wallet.New(wallet.Config{BaseURL: srv.URL, APIKey: "k"})
+	c, err := wallet.New(testConfig(srv.URL, "k"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -180,7 +249,7 @@ func TestDeployInsufficientGasBalance(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	c, _ := wallet.New(wallet.Config{BaseURL: srv.URL, APIKey: "k"})
+	c, _ := wallet.New(testConfig(srv.URL, "k"))
 	_, err := c.DeployWallet(context.Background(), "wlt_1", "idem-deploy")
 	if !wallet.IsInsufficientGasBalance(err) {
 		t.Fatalf("expected insufficient gas, got %v", err)
@@ -204,7 +273,7 @@ func TestDeployReplaySameUserOpHash(t *testing.T) {
 		})
 	}))
 	t.Cleanup(srv.Close)
-	c, _ := wallet.New(wallet.Config{BaseURL: srv.URL, APIKey: "k"})
+	c, _ := wallet.New(testConfig(srv.URL, "k"))
 	first, err := c.DeployWallet(context.Background(), "wlt_1", "same-key")
 	if err != nil {
 		t.Fatal(err)
@@ -229,7 +298,7 @@ func TestDeploySubmissionUnknown(t *testing.T) {
 		})
 	}))
 	t.Cleanup(srv.Close)
-	c, _ := wallet.New(wallet.Config{BaseURL: srv.URL, APIKey: "k"})
+	c, _ := wallet.New(testConfig(srv.URL, "k"))
 	_, err := c.DeployWallet(context.Background(), "wlt_1", "k1")
 	if !wallet.IsRetryable(err) || !wallet.IsSubmissionUnknown(err) {
 		t.Fatalf("expected retryable submission_unknown, got %v", err)
@@ -245,7 +314,7 @@ func TestDeployRejectedNotSameKeyRecoverable(t *testing.T) {
 		})
 	}))
 	t.Cleanup(srv.Close)
-	c, _ := wallet.New(wallet.Config{BaseURL: srv.URL, APIKey: "k"})
+	c, _ := wallet.New(testConfig(srv.URL, "k"))
 	_, err := c.DeployWallet(context.Background(), "wlt_1", "k1")
 	var api *wallet.APIError
 	if !errors.As(err, &api) || api.ErrorCode != wallet.CodeDeploymentRejected {
@@ -289,7 +358,7 @@ func TestWaitForDeployment(t *testing.T) {
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
 
-	c, _ := wallet.New(wallet.Config{BaseURL: srv.URL, APIKey: "k"})
+	c, _ := wallet.New(testConfig(srv.URL, "k"))
 	got, err := c.WaitForDeployment(context.Background(), "wlt_1", wallet.WaitOptions{
 		UserOpHash: "0xop", PollInterval: 10 * time.Millisecond, Timeout: time.Second,
 	})
@@ -315,7 +384,7 @@ func TestWaitForDeploymentTimeoutBoundsPollInterval(t *testing.T) {
 	}))
 	t.Cleanup(srv.Close)
 
-	c, _ := wallet.New(wallet.Config{BaseURL: srv.URL, APIKey: "k"})
+	c, _ := wallet.New(testConfig(srv.URL, "k"))
 	start := time.Now()
 	_, err := c.WaitForDeployment(context.Background(), "wlt_1", wallet.WaitOptions{
 		Timeout: 100 * time.Millisecond, PollInterval: 30 * time.Second,
@@ -348,7 +417,7 @@ func TestWaitForDeploymentParentCancel(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	c, _ := wallet.New(wallet.Config{BaseURL: srv.URL, APIKey: "k"})
+	c, _ := wallet.New(testConfig(srv.URL, "k"))
 	_, err := c.WaitForDeployment(ctx, "wlt_1", wallet.WaitOptions{
 		Timeout: time.Minute, PollInterval: time.Millisecond,
 	})
@@ -413,7 +482,7 @@ func TestAllowlistTransferUserOp(t *testing.T) {
 	})
 	srv := httptest.NewServer(mux)
 	t.Cleanup(srv.Close)
-	c, _ := wallet.New(wallet.Config{BaseURL: srv.URL, APIKey: "k"})
+	c, _ := wallet.New(testConfig(srv.URL, "k"))
 
 	entry, err := c.AddAllowlist(context.Background(), "wlt_1", wallet.AllowlistInput{
 		Address:   "0xReceiver00000000000000000000000000000001",
@@ -549,9 +618,10 @@ func TestDeployHTTPTimeoutThenSameKeyReplay(t *testing.T) {
 	t.Cleanup(srv.Close)
 
 	c, err := wallet.New(wallet.Config{
-		BaseURL:        srv.URL,
-		APIKey:         "k",
-		DefaultTimeout: 40 * time.Millisecond,
+		BaseURL:            srv.URL,
+		APIKey:             "k",
+		DefaultTimeout:     40 * time.Millisecond,
+		AllowHTTPLocalhost: true,
 	})
 	if err != nil {
 		t.Fatal(err)

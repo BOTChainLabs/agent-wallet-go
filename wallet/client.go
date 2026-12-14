@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -36,11 +37,10 @@ type Client struct {
 
 // New validates Config and returns a Client.
 func New(cfg Config) (*Client, error) {
-	base := strings.TrimSpace(cfg.BaseURL)
-	if base == "" {
-		return nil, ErrMissingBaseURL
+	base, err := normalizeBaseURL(cfg.BaseURL, cfg.AllowHTTPLocalhost)
+	if err != nil {
+		return nil, err
 	}
-	base = strings.TrimRight(base, "/")
 	key := strings.TrimSpace(cfg.APIKey)
 	if key == "" {
 		return nil, ErrMissingAPIKey
@@ -51,7 +51,12 @@ func New(cfg Config) (*Client, error) {
 	}
 	httpClient := cfg.HTTPClient
 	if httpClient == nil {
-		httpClient = &http.Client{Timeout: timeout}
+		httpClient = &http.Client{
+			Timeout: timeout,
+			CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+				return ErrRedirectNotAllowed
+			},
+		}
 	}
 	return &Client{
 		baseURL: base,
@@ -59,6 +64,48 @@ func New(cfg Config) (*Client, error) {
 		http:    httpClient,
 		timeout: timeout,
 	}, nil
+}
+
+// normalizeBaseURL requires an absolute https URL, or http on loopback when
+// allowHTTPLocalhost is set.
+func normalizeBaseURL(raw string, allowHTTPLocalhost bool) (string, error) {
+	base := strings.TrimSpace(raw)
+	if base == "" {
+		return "", ErrMissingBaseURL
+	}
+	// Reject query strings before parse normalization: path joins use
+	// baseURL+path, so ?env=prod/v1/wallets would keep Path=/gateway.
+	if strings.Contains(base, "?") {
+		return "", ErrInvalidBaseURL
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme == "" || u.Host == "" || u.User != nil {
+		return "", ErrInvalidBaseURL
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		// ok
+	case "http":
+		if !allowHTTPLocalhost || !isLoopbackHost(u.Hostname()) {
+			return "", ErrInsecureBaseURL
+		}
+	default:
+		return "", ErrInvalidBaseURL
+	}
+	u.Fragment = ""
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(host)
+	if h == "" {
+		return false
+	}
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }
 
 // CreateWallet creates a counterfactual Kernel wallet (202) or replays (200).
@@ -76,7 +123,6 @@ func (c *Client) CreateWallet(ctx context.Context, in CreateWalletInput) (Create
 		ExternalAgentID: strings.TrimSpace(in.ExternalAgentID),
 		ChainID:         in.ChainID,
 		IdentityID:      strings.TrimSpace(in.IdentityID),
-		CallbackURL:     strings.TrimSpace(in.CallbackURL),
 	}
 	var out CreateWalletResult
 	err := c.doJSON(ctx, http.MethodPost, "/v1/wallets", in.IdempotencyKey, body, []int{http.StatusOK, http.StatusAccepted}, &out)
