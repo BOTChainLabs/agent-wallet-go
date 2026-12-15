@@ -30,6 +30,9 @@ const (
 	CodeDeploymentSubmissionUnavailable = "DEPLOYMENT_SUBMISSION_UNAVAILABLE"
 	CodeInternalError                   = "INTERNAL_ERROR"
 	CodeNotImplemented                  = "NOT_IMPLEMENTED"
+	CodeSetupInProgress                 = "SETUP_IN_PROGRESS"
+	CodeFundRequired                    = "FUND_REQUIRED"
+	CodeLegacyPaymentForbidden          = "LEGACY_PAYMENT_FORBIDDEN"
 )
 
 // Sentinel errors for local validation (before HTTP).
@@ -148,6 +151,24 @@ func IsSubmissionUnknown(err error) bool {
 	var api *APIError
 	if errors.As(err, &api) && api.Deployment != nil {
 		return api.Deployment.SubmissionUnknown
+	}
+	return false
+}
+
+// IsFundRequired reports 422 FUND_REQUIRED (Kernel needs USDT / BOT gas).
+func IsFundRequired(err error) bool {
+	var api *APIError
+	if errors.As(err, &api) {
+		return api.ErrorCode == CodeFundRequired
+	}
+	return false
+}
+
+// IsLegacyPaymentForbidden reports LEGACY_PAYMENT_FORBIDDEN under AGENT_AUTH_REQUIRED.
+func IsLegacyPaymentForbidden(err error) bool {
+	var api *APIError
+	if errors.As(err, &api) {
+		return api.ErrorCode == CodeLegacyPaymentForbidden
 	}
 	return false
 }

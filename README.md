@@ -1,6 +1,6 @@
 # agent-wallet-go
 
-BOT Chain **server-side wallet SDK** (Go). Your backend holds a project API Key and calls Wallet Service for counterfactual wallet creation, deployment quotes, self-funded deploy, allowlist, and constrained transfers.
+BOT Chain **server-side wallet SDK** (Go). Your backend holds a project API Key and calls Wallet Service for counterfactual wallet creation, deployment quotes, self-funded deploy, allowlist, constrained transfers, and related wallet admin APIs (`auth-mode`, resource-control assertions, payment readiness).
 
 Owner private keys are held by the platform Key Worker. This SDK **does not accept or store** Owner keys, and does not build UserOperations or fill Gas itself. Signing and on-chain submission are done by Wallet API.
 
@@ -70,6 +70,8 @@ On `submission_unknown` / `DEPLOYMENT_SUBMISSION_UNAVAILABLE`: keep calling `Wai
 | `wallet.IsDeploymentInProgress(err)` | 409; active deploy; replay with the original deploy key, then wait |
 | `wallet.IsWalletAlreadyDeployed(err)` | 409; already deployed; re-`GetWallet` and continue |
 | `wallet.IsSubmissionUnknown(err)` | Whether submission landed on-chain is unconfirmed |
+| `wallet.IsFundRequired(err)` | 422 `FUND_REQUIRED` (need USDT / BOT for setup) |
+| `wallet.IsLegacyPaymentForbidden(err)` | protected wallet blocked a legacy payment write |
 
 Distinguish `user_op_hash` (ERC-4337) from `tx_hash` (on-chain transaction).
 
@@ -96,8 +98,12 @@ The example uses stable `EXTERNAL_AGENT_ID` and per-step idempotency keys (see `
 | `WaitForDeployment` | Polls `GetWallet` (optionally also UserOp) |
 | `ListAllowlist` / `AddAllowlist` / `RemoveAllowlist` | allowlist |
 | `Transfer` / `GetUserOperation` | transfer and Op lookup |
+| `GetAuthMode` / `SetAuthMode` | `GET` / `PUT .../auth-mode` |
+| `CreateResourceControlAssertion` | `POST /v1/auth-resource-control-assertions` |
+| `EnsurePaymentReadiness` | `POST .../payment-readiness`（200 READY / 202 setup） |
+| `CreatePermit2Approval` | `POST .../payment-setup/permit2-approval` |
 
-Out of scope: platform-sponsored `provision` / `POST .../deploy`, and the six AgentPay payment endpoints. Contract: `wallet-service/docs/openapi/wallet-external.v1.yaml` (`0.1.0`).
+Out of scope: platform-sponsored `provision` / `POST .../deploy`, AgentPay payment endpoints (`payment-approvals` / `payment-authorizations` / x402), and Auth payment signing / product intents (use **`agentauth-go`**). How to bind a platform wallet to Auth is documented in Auth’s control-plane guide, not here. Contract: `wallet-service` live handlers + `docs/openapi/wallet-external.v1.yaml` (`0.1.0`; auth-mode / assertions / readiness may lag OpenAPI).
 
 ## Security
 

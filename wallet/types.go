@@ -1,6 +1,9 @@
 package wallet
 
-import "time"
+import (
+	"encoding/json"
+	"time"
+)
 
 // Status / policy enums mirror wallet-external.v1.yaml.
 
@@ -35,6 +38,22 @@ const (
 	RequestSourceAPI     = "API"
 	RequestSourceConsole = "CONSOLE"
 	RequestSourceAdmin   = "ADMIN"
+
+	// AuthMode* are wallet protection modes (GET/PUT .../auth-mode).
+	// SetAuthMode(AGENT_AUTH_REQUIRED) is pre-binding wallet admin state —
+	// not Auth SwitchToAuthPaymentMode (that lives in agentauth-go).
+	AuthModeLegacy            = "LEGACY"
+	AuthModeAgentAuthRequired = "AGENT_AUTH_REQUIRED"
+	AuthModeSourceMigration   = "MIGRATION"
+	AuthModeSourceManual      = "MANUAL"
+	// AuthModeDowngradeConfirm must be sent as confirmation when setting LEGACY.
+	AuthModeDowngradeConfirm = "DISABLE_AGENT_AUTH"
+
+	// Payment readiness / Permit2 setup (P1 Auth pre-binding).
+	PaymentReadinessStatusReady           = "READY"
+	PaymentReadinessStatusSetupInProgress = "SETUP_IN_PROGRESS"
+	// Permit2ApprovalPolicy is the only policy Wallet Service accepts.
+	Permit2ApprovalPolicy = "K0_CONFIGURED_LIMIT"
 
 	ChainIDBohrTestnet int64 = 968
 	ChainIDBOTMainnet  int64 = 677
@@ -222,6 +241,88 @@ type WaitOptions struct {
 	PollInterval time.Duration
 }
 
+// SetAuthModeInput is PUT /v1/wallets/{walletId}/auth-mode.
+// IdempotencyKey is required (header); SDK never invents one.
+// Confirmation must be DISABLE_AGENT_AUTH when AuthMode is LEGACY.
+type SetAuthModeInput struct {
+	WalletID       string
+	AuthMode       string // LEGACY | AGENT_AUTH_REQUIRED
+	Reason         string
+	Confirmation   string
+	IdempotencyKey string
+}
+
+// AuthModeView is GET/PUT .../auth-mode response.
+// UpdatedAt may be null for migration defaults (AuthModeSourceMigration).
+type AuthModeView struct {
+	WalletID       string     `json:"wallet_id"`
+	AuthMode       string     `json:"auth_mode"`
+	AuthModeSource string     `json:"auth_mode_source"`
+	UpdatedAt      *time.Time `json:"updated_at"`
+	Replayed       bool       `json:"replayed"`
+}
+
+// CreateResourceControlAssertionInput is POST /v1/auth-resource-control-assertions.
+// Resource / Grant / GrantLimits must match the Auth binding challenge; do not
+// invent payer. Pass opaque JSON matching the live Wallet Service shapes.
+type CreateResourceControlAssertionInput struct {
+	ChallengeToken string
+	Resource       json.RawMessage
+	Grant          json.RawMessage
+	GrantLimits    json.RawMessage
+	IdempotencyKey string
+}
+
+// ResourceControlAssertionResult is the assertion API response.
+// ResourceControlAssertion is handed to Auth CreateBinding as-is.
+type ResourceControlAssertionResult struct {
+	ResourceControlAssertion string          `json:"resource_control_assertion"`
+	Resource                 json.RawMessage `json:"resource"`
+	Grant                    json.RawMessage `json:"grant"`
+	GrantLimits              json.RawMessage `json:"grant_limits"`
+	ExpiresAt                time.Time       `json:"expires_at"`
+	Replayed                 bool            `json:"replayed"`
+}
+
+// PaymentReadinessInput is POST /v1/wallets/{walletId}/payment-readiness.
+// IdempotencyKey must be CanonicalPaymentReadyKey(walletID, chainID, asset);
+// the SDK never invents one.
+type PaymentReadinessInput struct {
+	WalletID       string
+	ChainID        int64
+	Asset          string // configured USDT address
+	Receiver       string // non-zero; used for PAYMENT/ALL allowlist check
+	IdempotencyKey string
+}
+
+// PaymentReadinessResult is the readiness answer.
+// READY → HTTP 200; SETUP_IN_PROGRESS → HTTP 202 (Approve outstanding).
+type PaymentReadinessResult struct {
+	Status     string `json:"status"`
+	UserOpHash string `json:"user_op_hash,omitempty"`
+	Replayed   bool   `json:"replayed,omitempty"`
+}
+
+// CreatePermit2ApprovalInput is POST .../payment-setup/permit2-approval.
+// Body must not include target/spender/amount/calldata (server rejects unknowns).
+// IdempotencyKey must be CanonicalPermit2SetupKey(walletID, chainID, asset).
+// Call before SetAuthMode(AGENT_AUTH_REQUIRED) when doing explicit setup.
+type CreatePermit2ApprovalInput struct {
+	WalletID       string
+	PayerProjectID string // must equal the API Key's project
+	ChainID        int64
+	Asset          string
+	ApprovalPolicy string // default Permit2ApprovalPolicy when empty
+	ApprovalID     string
+	IdempotencyKey string
+}
+
+// CreatePermit2ApprovalResult unwraps the permit2-approval response envelope.
+type CreatePermit2ApprovalResult struct {
+	UserOperation UserOp `json:"user_operation"`
+	Replayed      bool   `json:"replayed"`
+}
+
 type allowlistListResponse struct {
 	Entries []AllowlistEntry `json:"entries"`
 }
@@ -248,4 +349,31 @@ type transferRequestBody struct {
 	Amount         string `json:"amount"`
 	RequestSource  string `json:"request_source"`
 	IdempotencyKey string `json:"idempotency_key,omitempty"`
+}
+
+type setAuthModeRequestBody struct {
+	AuthMode     string `json:"auth_mode"`
+	Reason       string `json:"reason"`
+	Confirmation string `json:"confirmation,omitempty"`
+}
+
+type createResourceControlAssertionRequestBody struct {
+	ChallengeToken string          `json:"challenge_token"`
+	Resource       json.RawMessage `json:"resource"`
+	Grant          json.RawMessage `json:"grant"`
+	GrantLimits    json.RawMessage `json:"grant_limits"`
+}
+
+type paymentReadinessRequestBody struct {
+	ChainID  int64  `json:"chain_id"`
+	Asset    string `json:"asset"`
+	Receiver string `json:"receiver"`
+}
+
+type permit2ApprovalRequestBody struct {
+	PayerProjectID string `json:"payer_project_id"`
+	ChainID        int64  `json:"chain_id"`
+	Asset          string `json:"asset"`
+	ApprovalPolicy string `json:"approval_policy"`
+	ApprovalID     string `json:"approval_id"`
 }

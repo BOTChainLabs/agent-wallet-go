@@ -645,3 +645,570 @@ func TestDeployHTTPTimeoutThenSameKeyReplay(t *testing.T) {
 		t.Fatalf("replay user_op_hash=%q want %q (same key must recover first submission)", second.UserOpHash, wantHash)
 	}
 }
+
+func TestGetAuthMode(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/v1/wallets/wlt_1/auth-mode" {
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("X-API-Key") != "test-key" {
+			t.Fatalf("missing API key")
+		}
+		if r.Header.Get("Idempotency-Key") != "" {
+			t.Fatalf("GET must not send Idempotency-Key")
+		}
+		assertAllowedHeaders(t, r)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"wallet_id": "wlt_1", "auth_mode": "LEGACY",
+			"auth_mode_source": "MIGRATION", "updated_at": nil, "replayed": false,
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	c, err := wallet.New(testConfig(srv.URL, "test-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	view, err := c.GetAuthMode(context.Background(), "wlt_1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if view.WalletID != "wlt_1" || view.AuthMode != wallet.AuthModeLegacy || view.AuthModeSource != wallet.AuthModeSourceMigration {
+		t.Fatalf("unexpected view: %+v", view)
+	}
+	if view.UpdatedAt != nil || view.Replayed {
+		t.Fatalf("migration null updated_at / replayed: %+v", view)
+	}
+}
+
+func TestSetAuthModeUpgradeAndReplay(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPut || r.URL.Path != "/v1/wallets/wlt_1/auth-mode" {
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("X-API-Key") != "test-key" {
+			t.Fatalf("missing API key")
+		}
+		if r.Header.Get("Idempotency-Key") != "idem-auth-1" {
+			t.Fatalf("idempotency=%q", r.Header.Get("Idempotency-Key"))
+		}
+		assertAllowedHeaders(t, r)
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(body, &req)
+		if req["auth_mode"] != "AGENT_AUTH_REQUIRED" || req["reason"] != "enable for auth binding" {
+			t.Fatalf("bad body: %s", body)
+		}
+		if _, ok := req["confirmation"]; ok {
+			t.Fatalf("upgrade must omit confirmation: %s", body)
+		}
+		n := hits.Add(1)
+		replayed := n > 1
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"wallet_id": "wlt_1", "auth_mode": "AGENT_AUTH_REQUIRED",
+			"auth_mode_source": "MANUAL", "updated_at": "2026-03-15T10:00:00Z",
+			"replayed": replayed,
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	c, err := wallet.New(testConfig(srv.URL, "test-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := wallet.SetAuthModeInput{
+		WalletID: "wlt_1", AuthMode: wallet.AuthModeAgentAuthRequired,
+		Reason: "enable for auth binding", IdempotencyKey: "idem-auth-1",
+	}
+	first, err := c.SetAuthMode(context.Background(), in)
+	if err != nil || first.Replayed || first.AuthMode != wallet.AuthModeAgentAuthRequired {
+		t.Fatalf("first: %+v err=%v", first, err)
+	}
+	if first.UpdatedAt == nil || first.AuthModeSource != wallet.AuthModeSourceManual {
+		t.Fatalf("first meta: %+v", first)
+	}
+	second, err := c.SetAuthMode(context.Background(), in)
+	if err != nil || !second.Replayed || second.AuthMode != wallet.AuthModeAgentAuthRequired {
+		t.Fatalf("replay: %+v err=%v", second, err)
+	}
+}
+
+func TestSetAuthModeDowngradeConfirmation(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(body, &req)
+		if req["auth_mode"] != "LEGACY" || req["confirmation"] != wallet.AuthModeDowngradeConfirm {
+			t.Fatalf("downgrade body: %s", body)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"wallet_id": "wlt_1", "auth_mode": "LEGACY",
+			"auth_mode_source": "MANUAL", "updated_at": "2026-03-15T11:00:00Z",
+			"replayed": false,
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	c, _ := wallet.New(testConfig(srv.URL, "k"))
+	view, err := c.SetAuthMode(context.Background(), wallet.SetAuthModeInput{
+		WalletID: "wlt_1", AuthMode: wallet.AuthModeLegacy,
+		Reason: "exit agent auth", Confirmation: wallet.AuthModeDowngradeConfirm,
+		IdempotencyKey: "idem-down",
+	})
+	if err != nil || view.AuthMode != wallet.AuthModeLegacy {
+		t.Fatalf("got %+v err=%v", view, err)
+	}
+}
+
+func TestSetAuthModeRequiresIdempotencyKey(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(srv.Close)
+
+	c, _ := wallet.New(testConfig(srv.URL, "k"))
+	_, err := c.SetAuthMode(context.Background(), wallet.SetAuthModeInput{
+		WalletID: "wlt_1", AuthMode: wallet.AuthModeAgentAuthRequired, Reason: "x",
+	})
+	if !errors.Is(err, wallet.ErrMissingIdempotencyKey) {
+		t.Fatalf("got %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("HTTP must not run when idempotency key missing")
+	}
+}
+
+func TestSetAuthModeAPIErrors(t *testing.T) {
+	t.Parallel()
+	cases := []struct {
+		name   string
+		status int
+		code   string
+	}{
+		{"unauthorized", http.StatusUnauthorized, wallet.CodeProjectAuthRequired},
+		{"not_found", http.StatusNotFound, wallet.CodeNotFound},
+		{"conflict", http.StatusConflict, "AUTH_MODE_DOWNGRADE_BLOCKED"},
+	}
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error_code": tc.code, "error_message": tc.name,
+				})
+			}))
+			t.Cleanup(srv.Close)
+			c, _ := wallet.New(testConfig(srv.URL, "k"))
+			_, err := c.SetAuthMode(context.Background(), wallet.SetAuthModeInput{
+				WalletID: "wlt_1", AuthMode: wallet.AuthModeAgentAuthRequired,
+				Reason: "x", IdempotencyKey: "idem",
+			})
+			var api *wallet.APIError
+			if !errors.As(err, &api) || api.Status != tc.status || api.ErrorCode != tc.code {
+				t.Fatalf("got %v", err)
+			}
+			if wallet.IsRetryable(err) {
+				t.Fatalf("%s must not be retryable", tc.code)
+			}
+		})
+	}
+}
+
+func TestCreateResourceControlAssertionSuccessAndReplay(t *testing.T) {
+	t.Parallel()
+	const assertion = "eyJhbGciOiJFUzI1NiJ9.assertion.sig"
+	// asset must be a lowercase 0x-prefixed 20-byte address (wallet-service NormalizeChallengeResource).
+	const asset = "0x75edc9335175fc0552d51d48439f229c10420fe3"
+	resource := json.RawMessage(`{"resource_type":"WALLET_ACCOUNT","network":"eip155:968","asset":"` + asset + `","wallet_id":"wlt_1"}`)
+	grant := json.RawMessage(`{"action_type":"X402_PAYMENT","services":[{"service_id":"svc","config_version":1}]}`)
+	limits := json.RawMessage(`{"per_action_limit":"100","daily_limit":"1000","lifetime_limit":"10000","max_inflight_units":"50","max_inflight_count":3}`)
+
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/auth-resource-control-assertions" {
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("X-API-Key") != "test-key" {
+			t.Fatalf("missing API key")
+		}
+		if r.Header.Get("Idempotency-Key") != "idem-assert-1" {
+			t.Fatalf("idempotency=%q", r.Header.Get("Idempotency-Key"))
+		}
+		assertAllowedHeaders(t, r)
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(body, &req)
+		if req["challenge_token"] != "chal_token" {
+			t.Fatalf("bad challenge: %s", body)
+		}
+		if len(req) != 4 {
+			t.Fatalf("body must have exactly 4 fields: %s", body)
+		}
+		for _, k := range []string{"challenge_token", "resource", "grant", "grant_limits"} {
+			if _, ok := req[k]; !ok {
+				t.Fatalf("missing %s in %s", k, body)
+			}
+		}
+		res, _ := req["resource"].(map[string]any)
+		if res["asset"] != asset || res["resource_type"] != "WALLET_ACCOUNT" || res["wallet_id"] != "wlt_1" {
+			t.Fatalf("resource must match challenge fixture: %v", res)
+		}
+		if _, hasPayer := res["payer"]; hasPayer {
+			t.Fatalf("WALLET_ACCOUNT must omit payer: %v", res)
+		}
+		n := hits.Add(1)
+		status := http.StatusCreated
+		replayed := false
+		if n > 1 {
+			status = http.StatusOK
+			replayed = true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"resource_control_assertion": assertion,
+			"resource":                   json.RawMessage(resource),
+			"grant":                      json.RawMessage(grant),
+			"grant_limits":               json.RawMessage(limits),
+			"expires_at":                 "2026-03-15T12:00:00Z",
+			"replayed":                   replayed,
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	c, err := wallet.New(testConfig(srv.URL, "test-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := wallet.CreateResourceControlAssertionInput{
+		ChallengeToken: "chal_token",
+		Resource:       resource,
+		Grant:          grant,
+		GrantLimits:    limits,
+		IdempotencyKey: "idem-assert-1",
+	}
+	first, err := c.CreateResourceControlAssertion(context.Background(), in)
+	if err != nil || first.Replayed || first.ResourceControlAssertion != assertion {
+		t.Fatalf("first: %+v err=%v", first, err)
+	}
+	if first.ExpiresAt.IsZero() {
+		t.Fatalf("expected expires_at")
+	}
+	second, err := c.CreateResourceControlAssertion(context.Background(), in)
+	if err != nil || !second.Replayed || second.ResourceControlAssertion != assertion {
+		t.Fatalf("replay: %+v err=%v", second, err)
+	}
+}
+
+func TestCreateResourceControlAssertionIdempotencyConflict(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error_code":    wallet.CodeIdempotencyKeyConflicts,
+			"error_message": "same key different body",
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	c, _ := wallet.New(testConfig(srv.URL, "k"))
+	_, err := c.CreateResourceControlAssertion(context.Background(), wallet.CreateResourceControlAssertionInput{
+		ChallengeToken: "chal", Resource: json.RawMessage(`{}`),
+		Grant: json.RawMessage(`{}`), GrantLimits: json.RawMessage(`{}`),
+		IdempotencyKey: "idem-conflict",
+	})
+	var api *wallet.APIError
+	if !errors.As(err, &api) || api.Status != http.StatusConflict || api.ErrorCode != wallet.CodeIdempotencyKeyConflicts {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestCreateResourceControlAssertionRequiresIdempotencyKey(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+	}))
+	t.Cleanup(srv.Close)
+
+	c, _ := wallet.New(testConfig(srv.URL, "k"))
+	_, err := c.CreateResourceControlAssertion(context.Background(), wallet.CreateResourceControlAssertionInput{
+		ChallengeToken: "chal",
+	})
+	if !errors.Is(err, wallet.ErrMissingIdempotencyKey) {
+		t.Fatalf("got %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatalf("HTTP must not run")
+	}
+}
+
+func assertAllowedHeaders(t *testing.T, r *http.Request) {
+	t.Helper()
+	allowed := map[string]struct{}{
+		"Accept": {}, "Content-Type": {}, "X-Api-Key": {}, "Idempotency-Key": {},
+		// httptest / Go may set these transport headers; ignore them.
+		"User-Agent": {}, "Content-Length": {}, "Accept-Encoding": {},
+	}
+	for name := range r.Header {
+		canon := http.CanonicalHeaderKey(name)
+		if _, ok := allowed[canon]; ok {
+			continue
+		}
+		// Explicitly forbid Auth Controller / Runtime envelopes.
+		lower := strings.ToLower(name)
+		if strings.Contains(lower, "controller") || strings.Contains(lower, "runtime") ||
+			strings.HasPrefix(lower, "x-agentauth") || strings.Contains(lower, "signature") {
+			t.Fatalf("forbidden header %q", name)
+		}
+		t.Fatalf("unexpected header %q", name)
+	}
+}
+
+func TestCanonicalPaymentAndPermit2Keys(t *testing.T) {
+	t.Parallel()
+	asset := "0x75edC9335175Fc0552D51D48439F229c10420fe3"
+	ready := wallet.CanonicalPaymentReadyKey("wlt_1", 968, asset)
+	if ready != "payment-ready:wlt_1:968:"+strings.ToLower(asset) {
+		t.Fatalf("ready key = %q", ready)
+	}
+	setup := wallet.CanonicalPermit2SetupKey("wlt_1", 968, asset)
+	if setup != "permit2-setup:wlt_1:968:"+strings.ToLower(asset) {
+		t.Fatalf("setup key = %q", setup)
+	}
+}
+
+func TestEnsurePaymentReadinessReadyAndSetupInProgress(t *testing.T) {
+	t.Parallel()
+	const (
+		walletID = "wlt_1"
+		asset    = "0x75edC9335175Fc0552D51D48439F229c10420fe3"
+		receiver = "0x1111111111111111111111111111111111111111"
+	)
+	wantKey := wallet.CanonicalPaymentReadyKey(walletID, 968, asset)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/wallets/wlt_1/payment-readiness" {
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("X-API-Key") != "test-key" {
+			t.Fatalf("missing API key")
+		}
+		if r.Header.Get("Idempotency-Key") != wantKey {
+			t.Fatalf("idempotency=%q want %q", r.Header.Get("Idempotency-Key"), wantKey)
+		}
+		assertAllowedHeaders(t, r)
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(body, &req)
+		if len(req) != 3 {
+			t.Fatalf("body must be chain_id/asset/receiver only: %s", body)
+		}
+		if int64(req["chain_id"].(float64)) != 968 || req["asset"] != asset || req["receiver"] != receiver {
+			t.Fatalf("bad body: %s", body)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if hits.Add(1) == 1 {
+			w.WriteHeader(http.StatusAccepted)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"status": "SETUP_IN_PROGRESS", "user_op_hash": "0xapprove1",
+			})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "READY"})
+	}))
+	t.Cleanup(srv.Close)
+
+	c, err := wallet.New(testConfig(srv.URL, "test-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := wallet.PaymentReadinessInput{
+		WalletID: walletID, ChainID: 968, Asset: asset, Receiver: receiver,
+		IdempotencyKey: wantKey,
+	}
+	first, err := c.EnsurePaymentReadiness(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if first.Status != wallet.PaymentReadinessStatusSetupInProgress || first.UserOpHash != "0xapprove1" {
+		t.Fatalf("setup: %+v", first)
+	}
+	second, err := c.EnsurePaymentReadiness(context.Background(), in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if second.Status != wallet.PaymentReadinessStatusReady || second.UserOpHash != "" {
+		t.Fatalf("ready: %+v", second)
+	}
+}
+
+func TestEnsurePaymentReadinessRequiresIdempotencyKey(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+	}))
+	t.Cleanup(srv.Close)
+
+	c, _ := wallet.New(testConfig(srv.URL, "k"))
+	_, err := c.EnsurePaymentReadiness(context.Background(), wallet.PaymentReadinessInput{
+		WalletID: "wlt_1", ChainID: 968, Asset: "0xabc", Receiver: "0xdef",
+	})
+	if !errors.Is(err, wallet.ErrMissingIdempotencyKey) {
+		t.Fatalf("got %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatal("HTTP must not run")
+	}
+}
+
+func TestEnsurePaymentReadinessFundRequired(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error_code": wallet.CodeFundRequired, "error_message": "need USDT or BOT",
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	c, _ := wallet.New(testConfig(srv.URL, "k"))
+	_, err := c.EnsurePaymentReadiness(context.Background(), wallet.PaymentReadinessInput{
+		WalletID: "wlt_1", ChainID: 968,
+		Asset: "0x75edC9335175Fc0552D51D48439F229c10420fe3",
+		Receiver: "0x1111111111111111111111111111111111111111",
+		IdempotencyKey: wallet.CanonicalPaymentReadyKey("wlt_1", 968, "0x75edC9335175Fc0552D51D48439F229c10420fe3"),
+	})
+	if !wallet.IsFundRequired(err) || wallet.IsRetryable(err) {
+		t.Fatalf("got %v", err)
+	}
+}
+
+func TestCreatePermit2ApprovalSuccessAndReplay(t *testing.T) {
+	t.Parallel()
+	const (
+		walletID = "wlt_1"
+		asset    = "0x75edC9335175Fc0552D51D48439F229c10420fe3"
+		project  = "prj_1"
+	)
+	wantKey := wallet.CanonicalPermit2SetupKey(walletID, 968, asset)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/wallets/wlt_1/payment-setup/permit2-approval" {
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Idempotency-Key") != wantKey {
+			t.Fatalf("idempotency=%q", r.Header.Get("Idempotency-Key"))
+		}
+		assertAllowedHeaders(t, r)
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(body, &req)
+		for _, forbidden := range []string{"target", "spender", "amount", "calldata", "paymaster"} {
+			if _, ok := req[forbidden]; ok {
+				t.Fatalf("must not send %s: %s", forbidden, body)
+			}
+		}
+		if req["payer_project_id"] != project || req["approval_policy"] != wallet.Permit2ApprovalPolicy {
+			t.Fatalf("bad body: %s", body)
+		}
+		if req["approval_id"] != wantKey {
+			t.Fatalf("approval_id=%v", req["approval_id"])
+		}
+		n := hits.Add(1)
+		status := http.StatusAccepted
+		replayed := false
+		if n > 1 {
+			status = http.StatusOK
+			replayed = true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"user_operation": map[string]any{
+				"user_op_hash": "0xpermit2", "wallet_id": walletID, "chain_id": 968,
+				"op_type": "PERMIT2_APPROVE", "status": "SUBMITTED", "sender": "0x2",
+				"attempt": 1, "created_at": "2026-03-15T00:00:00Z", "updated_at": "2026-03-15T00:00:00Z",
+			},
+			"replayed": replayed,
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	c, err := wallet.New(testConfig(srv.URL, "test-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := wallet.CreatePermit2ApprovalInput{
+		WalletID: walletID, PayerProjectID: project, ChainID: 968, Asset: asset,
+		ApprovalID: wantKey, IdempotencyKey: wantKey,
+	}
+	first, err := c.CreatePermit2Approval(context.Background(), in)
+	if err != nil || first.Replayed || first.UserOperation.UserOpHash != "0xpermit2" {
+		t.Fatalf("first: %+v err=%v", first, err)
+	}
+	second, err := c.CreatePermit2Approval(context.Background(), in)
+	if err != nil || !second.Replayed || second.UserOperation.UserOpHash != "0xpermit2" {
+		t.Fatalf("replay: %+v err=%v", second, err)
+	}
+}
+
+func TestCreatePermit2ApprovalRequiresIdempotencyKey(t *testing.T) {
+	t.Parallel()
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+	}))
+	t.Cleanup(srv.Close)
+
+	c, _ := wallet.New(testConfig(srv.URL, "k"))
+	_, err := c.CreatePermit2Approval(context.Background(), wallet.CreatePermit2ApprovalInput{
+		WalletID: "wlt_1", PayerProjectID: "prj", ChainID: 968,
+		Asset: "0xabc", ApprovalID: "id",
+	})
+	if !errors.Is(err, wallet.ErrMissingIdempotencyKey) {
+		t.Fatalf("got %v", err)
+	}
+	if hits.Load() != 0 {
+		t.Fatal("HTTP must not run")
+	}
+}
+
+func TestCreatePermit2ApprovalLegacyForbidden(t *testing.T) {
+	t.Parallel()
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusForbidden)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error_code": wallet.CodeLegacyPaymentForbidden, "error_message": "protected",
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	c, _ := wallet.New(testConfig(srv.URL, "k"))
+	asset := "0x75edC9335175Fc0552D51D48439F229c10420fe3"
+	key := wallet.CanonicalPermit2SetupKey("wlt_1", 968, asset)
+	_, err := c.CreatePermit2Approval(context.Background(), wallet.CreatePermit2ApprovalInput{
+		WalletID: "wlt_1", PayerProjectID: "prj", ChainID: 968, Asset: asset,
+		ApprovalID: key, IdempotencyKey: key,
+	})
+	if !wallet.IsLegacyPaymentForbidden(err) || wallet.IsRetryable(err) {
+		t.Fatalf("got %v", err)
+	}
+}

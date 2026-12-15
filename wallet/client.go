@@ -353,6 +353,134 @@ func (c *Client) GetUserOperation(ctx context.Context, userOpHash string) (UserO
 	return out, err
 }
 
+// GetAuthMode returns the wallet protection mode (LEGACY / AGENT_AUTH_REQUIRED).
+func (c *Client) GetAuthMode(ctx context.Context, walletID string) (AuthModeView, error) {
+	if err := requireID(walletID, ErrMissingWalletID); err != nil {
+		return AuthModeView{}, err
+	}
+	path := "/v1/wallets/" + url.PathEscape(walletID) + "/auth-mode"
+	var out AuthModeView
+	err := c.doJSON(ctx, http.MethodGet, path, "", nil, []int{http.StatusOK}, &out)
+	return out, err
+}
+
+// SetAuthMode updates the wallet protection mode. Always expects HTTP 200.
+// IdempotencyKey is required; SDK never invents one.
+// Setting LEGACY requires Confirmation=DISABLE_AGENT_AUTH (server-enforced).
+// This is pre-binding wallet admin state — not Auth SwitchToAuthPaymentMode.
+func (c *Client) SetAuthMode(ctx context.Context, in SetAuthModeInput) (AuthModeView, error) {
+	if err := requireID(in.WalletID, ErrMissingWalletID); err != nil {
+		return AuthModeView{}, err
+	}
+	if err := requireID(in.IdempotencyKey, ErrMissingIdempotencyKey); err != nil {
+		return AuthModeView{}, err
+	}
+	mode := strings.TrimSpace(in.AuthMode)
+	if mode == "" {
+		return AuthModeView{}, fmt.Errorf("wallet: auth_mode is required")
+	}
+	body := setAuthModeRequestBody{
+		AuthMode:     mode,
+		Reason:       strings.TrimSpace(in.Reason),
+		Confirmation: strings.TrimSpace(in.Confirmation),
+	}
+	path := "/v1/wallets/" + url.PathEscape(in.WalletID) + "/auth-mode"
+	var out AuthModeView
+	err := c.doJSON(ctx, http.MethodPut, path, in.IdempotencyKey, body, []int{http.StatusOK}, &out)
+	return out, err
+}
+
+// CreateResourceControlAssertion issues a resource-control assertion for Auth
+// CreateBinding. Path is global /v1/auth-resource-control-assertions (not under
+// /wallets/{id}). Expects 201 on first success and 200 on idempotent replay.
+// Uses project X-API-Key only — never Controller Key or Runtime signing headers.
+func (c *Client) CreateResourceControlAssertion(ctx context.Context, in CreateResourceControlAssertionInput) (ResourceControlAssertionResult, error) {
+	if err := requireID(in.IdempotencyKey, ErrMissingIdempotencyKey); err != nil {
+		return ResourceControlAssertionResult{}, err
+	}
+	if strings.TrimSpace(in.ChallengeToken) == "" {
+		return ResourceControlAssertionResult{}, fmt.Errorf("wallet: challenge_token is required")
+	}
+	body := createResourceControlAssertionRequestBody{
+		ChallengeToken: strings.TrimSpace(in.ChallengeToken),
+		Resource:       in.Resource,
+		Grant:          in.Grant,
+		GrantLimits:    in.GrantLimits,
+	}
+	var out ResourceControlAssertionResult
+	err := c.doJSON(ctx, http.MethodPost, "/v1/auth-resource-control-assertions", in.IdempotencyKey, body, []int{http.StatusOK, http.StatusCreated}, &out)
+	return out, err
+}
+
+// EnsurePaymentReadiness checks DEPLOYED + payment allowlist + Permit2 allowance
+// (and may submit Approve). Prefer calling this before SetAuthMode(AGENT_AUTH_REQUIRED).
+// READY → 200; SETUP_IN_PROGRESS → 202 (both are success responses here).
+// IdempotencyKey must be CanonicalPaymentReadyKey(...); SDK never invents one.
+func (c *Client) EnsurePaymentReadiness(ctx context.Context, in PaymentReadinessInput) (PaymentReadinessResult, error) {
+	if err := requireID(in.WalletID, ErrMissingWalletID); err != nil {
+		return PaymentReadinessResult{}, err
+	}
+	if err := requireID(in.IdempotencyKey, ErrMissingIdempotencyKey); err != nil {
+		return PaymentReadinessResult{}, err
+	}
+	if in.ChainID == 0 {
+		return PaymentReadinessResult{}, fmt.Errorf("wallet: chain_id is required")
+	}
+	asset := strings.TrimSpace(in.Asset)
+	receiver := strings.TrimSpace(in.Receiver)
+	if asset == "" || receiver == "" {
+		return PaymentReadinessResult{}, fmt.Errorf("wallet: asset and receiver are required")
+	}
+	body := paymentReadinessRequestBody{
+		ChainID:  in.ChainID,
+		Asset:    asset,
+		Receiver: receiver,
+	}
+	path := "/v1/wallets/" + url.PathEscape(in.WalletID) + "/payment-readiness"
+	var out PaymentReadinessResult
+	err := c.doJSON(ctx, http.MethodPost, path, in.IdempotencyKey, body, []int{http.StatusOK, http.StatusAccepted}, &out)
+	return out, err
+}
+
+// CreatePermit2Approval submits a Permit2 Approve UserOp for the configured
+// USDT allowance. Prefer EnsurePaymentReadiness when you only need readiness;
+// use this when you need the UserOp explicitly.
+// First success → 202; idempotent replay → 200.
+// IdempotencyKey must be CanonicalPermit2SetupKey(...). Do this before
+// SetAuthMode(AGENT_AUTH_REQUIRED) when performing explicit setup.
+func (c *Client) CreatePermit2Approval(ctx context.Context, in CreatePermit2ApprovalInput) (CreatePermit2ApprovalResult, error) {
+	if err := requireID(in.WalletID, ErrMissingWalletID); err != nil {
+		return CreatePermit2ApprovalResult{}, err
+	}
+	if err := requireID(in.IdempotencyKey, ErrMissingIdempotencyKey); err != nil {
+		return CreatePermit2ApprovalResult{}, err
+	}
+	if in.ChainID == 0 {
+		return CreatePermit2ApprovalResult{}, fmt.Errorf("wallet: chain_id is required")
+	}
+	payer := strings.TrimSpace(in.PayerProjectID)
+	asset := strings.TrimSpace(in.Asset)
+	approvalID := strings.TrimSpace(in.ApprovalID)
+	if payer == "" || asset == "" || approvalID == "" {
+		return CreatePermit2ApprovalResult{}, fmt.Errorf("wallet: payer_project_id, asset, and approval_id are required")
+	}
+	policy := strings.TrimSpace(in.ApprovalPolicy)
+	if policy == "" {
+		policy = Permit2ApprovalPolicy
+	}
+	body := permit2ApprovalRequestBody{
+		PayerProjectID: payer,
+		ChainID:        in.ChainID,
+		Asset:          asset,
+		ApprovalPolicy: policy,
+		ApprovalID:     approvalID,
+	}
+	path := "/v1/wallets/" + url.PathEscape(in.WalletID) + "/payment-setup/permit2-approval"
+	var out CreatePermit2ApprovalResult
+	err := c.doJSON(ctx, http.MethodPost, path, in.IdempotencyKey, body, []int{http.StatusOK, http.StatusAccepted}, &out)
+	return out, err
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path, idempotencyKey string, body any, okStatuses []int, out any) error {
 	var reader io.Reader
 	if body != nil {
