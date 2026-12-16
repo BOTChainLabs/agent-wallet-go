@@ -14,7 +14,7 @@ Aligned with [`agent-wallet-ts`](../agent-wallet-ts/) on method surface and erro
 ## Install
 
 ```bash
-go get github.com/BOTChainLabs/agent-wallet-go@v0.1.1
+go get github.com/BOTChainLabs/agent-wallet-go@v0.2.0
 ```
 
 ```go
