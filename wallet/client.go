@@ -412,6 +412,31 @@ func (c *Client) CreateResourceControlAssertion(ctx context.Context, in CreateRe
 	return out, err
 }
 
+// CreateWalletExitAssertion issues a purpose-limited exit authorization for Auth
+// pre-bind DisablePaymentProtection (WALLET_DIRECT). Path is global
+// /v1/auth-wallet-exit-assertions. Expects 201 on first success and 200 on replay.
+// Uses project X-API-Key only — never Controller Key.
+func (c *Client) CreateWalletExitAssertion(ctx context.Context, in CreateWalletExitAssertionInput) (WalletExitAssertionResult, error) {
+	if err := requireID(in.IdempotencyKey, ErrMissingIdempotencyKey); err != nil {
+		return WalletExitAssertionResult{}, err
+	}
+	walletID := strings.TrimSpace(in.WalletID)
+	authProjectID := strings.TrimSpace(in.AuthProjectID)
+	if walletID == "" {
+		return WalletExitAssertionResult{}, fmt.Errorf("wallet: wallet_id is required")
+	}
+	if authProjectID == "" {
+		return WalletExitAssertionResult{}, fmt.Errorf("wallet: auth_project_id is required")
+	}
+	body := createWalletExitAssertionRequestBody{
+		WalletID:      walletID,
+		AuthProjectID: authProjectID,
+	}
+	var out WalletExitAssertionResult
+	err := c.doJSON(ctx, http.MethodPost, "/v1/auth-wallet-exit-assertions", in.IdempotencyKey, body, []int{http.StatusOK, http.StatusCreated}, &out)
+	return out, err
+}
+
 // EnsurePaymentReadiness checks DEPLOYED + payment allowlist + Permit2 allowance
 // (and may submit Approve). Prefer calling this before SetAuthMode(AGENT_AUTH_REQUIRED).
 // READY → 200; SETUP_IN_PROGRESS → 202 (both are success responses here).

@@ -3,6 +3,7 @@
 ## 0.2.0
 
 - Auth pre-binding admin surface: `GetAuthMode`, `SetAuthMode`, `CreateResourceControlAssertion` (project `X-API-Key` only; no Auth payment signing).
+- Pre-bind Auth exit: `CreateWalletExitAssertion` (`POST /v1/auth-wallet-exit-assertions`) — purpose `DISABLE_AGENT_AUTH`, for Auth `wallet_exit_assertion`.
 - P1 payment setup: `EnsurePaymentReadiness`, `CreatePermit2Approval`, plus `CanonicalPaymentReadyKey` / `CanonicalPermit2SetupKey` and `IsFundRequired` / `IsLegacyPaymentForbidden`.
 - Remove public `CallbackURL` from create-wallet input (external projects must not set `callback_url`).
 - Require absolute HTTPS `BaseURL`; opt-in `AllowHTTPLocalhost` for loopback HTTP only.

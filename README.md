@@ -100,6 +100,7 @@ The example uses stable `EXTERNAL_AGENT_ID` and per-step idempotency keys (see `
 | `Transfer` / `GetUserOperation` | transfer and Op lookup |
 | `GetAuthMode` / `SetAuthMode` | `GET` / `PUT .../auth-mode` |
 | `CreateResourceControlAssertion` | `POST /v1/auth-resource-control-assertions` |
+| `CreateWalletExitAssertion` | `POST /v1/auth-wallet-exit-assertions` (pre-bind Auth exit) |
 | `EnsurePaymentReadiness` | `POST .../payment-readiness`（200 READY / 202 setup） |
 | `CreatePermit2Approval` | `POST .../payment-setup/permit2-approval` |
 

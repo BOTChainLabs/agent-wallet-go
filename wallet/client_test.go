@@ -912,6 +912,62 @@ func TestCreateResourceControlAssertionSuccessAndReplay(t *testing.T) {
 	}
 }
 
+func TestCreateWalletExitAssertionSuccessAndReplay(t *testing.T) {
+	t.Parallel()
+	const assertion = "eyJhbGciOiJFZERTQSJ9.exit.sig"
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/v1/auth-wallet-exit-assertions" {
+			t.Fatalf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+		if r.Header.Get("Idempotency-Key") != "idem-exit-1" {
+			t.Fatalf("idempotency=%q", r.Header.Get("Idempotency-Key"))
+		}
+		assertAllowedHeaders(t, r)
+		body, _ := io.ReadAll(r.Body)
+		var req map[string]any
+		_ = json.Unmarshal(body, &req)
+		if req["wallet_id"] != "wlt_1" || req["auth_project_id"] != "aprj_1" {
+			t.Fatalf("body=%s", body)
+		}
+		n := hits.Add(1)
+		status := http.StatusCreated
+		replayed := false
+		if n > 1 {
+			status = http.StatusOK
+			replayed = true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"wallet_exit_assertion": assertion,
+			"wallet_id":             "wlt_1",
+			"wallet_project_id":     "wprj_1",
+			"auth_project_id":       "aprj_1",
+			"purpose":               "DISABLE_AGENT_AUTH",
+			"expires_at":            "2026-03-17T12:05:00Z",
+			"replayed":              replayed,
+		})
+	}))
+	t.Cleanup(srv.Close)
+
+	c, err := wallet.New(testConfig(srv.URL, "test-key"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := wallet.CreateWalletExitAssertionInput{
+		WalletID: "wlt_1", AuthProjectID: "aprj_1", IdempotencyKey: "idem-exit-1",
+	}
+	first, err := c.CreateWalletExitAssertion(context.Background(), in)
+	if err != nil || first.Replayed || first.WalletExitAssertion != assertion {
+		t.Fatalf("first: %+v err=%v", first, err)
+	}
+	second, err := c.CreateWalletExitAssertion(context.Background(), in)
+	if err != nil || !second.Replayed || second.WalletExitAssertion != assertion {
+		t.Fatalf("replay: %+v err=%v", second, err)
+	}
+}
+
 func TestCreateResourceControlAssertionIdempotencyConflict(t *testing.T) {
 	t.Parallel()
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1091,8 +1147,8 @@ func TestEnsurePaymentReadinessFundRequired(t *testing.T) {
 	c, _ := wallet.New(testConfig(srv.URL, "k"))
 	_, err := c.EnsurePaymentReadiness(context.Background(), wallet.PaymentReadinessInput{
 		WalletID: "wlt_1", ChainID: 968,
-		Asset: "0x75edC9335175Fc0552D51D48439F229c10420fe3",
-		Receiver: "0x1111111111111111111111111111111111111111",
+		Asset:          "0x75edC9335175Fc0552D51D48439F229c10420fe3",
+		Receiver:       "0x1111111111111111111111111111111111111111",
 		IdempotencyKey: wallet.CanonicalPaymentReadyKey("wlt_1", 968, "0x75edC9335175Fc0552D51D48439F229c10420fe3"),
 	})
 	if !wallet.IsFundRequired(err) || wallet.IsRetryable(err) {

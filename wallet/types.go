@@ -67,7 +67,7 @@ type Config struct {
 	// *http.Client that refuses redirects (CheckRedirect). A custom HTTPDoer
 	// must enforce the same redirect policy; the SDK cannot stop a custom
 	// Doer from forwarding X-API-Key to a redirect hop.
-	HTTPClient HTTPDoer
+	HTTPClient     HTTPDoer
 	DefaultTimeout time.Duration
 	// AllowHTTPLocalhost permits http:// only for localhost / loopback hosts.
 	// Production BaseURL must be absolute https://.
@@ -284,6 +284,27 @@ type ResourceControlAssertionResult struct {
 	Replayed                 bool            `json:"replayed"`
 }
 
+// CreateWalletExitAssertionInput is POST /v1/auth-wallet-exit-assertions.
+// AuthProjectID is the Auth Controller project that will call DisablePaymentProtection.
+// Uses project X-API-Key only — never Controller Key.
+type CreateWalletExitAssertionInput struct {
+	WalletID       string
+	AuthProjectID  string
+	IdempotencyKey string
+}
+
+// WalletExitAssertionResult is handed to Auth DisablePaymentProtection as
+// WalletExitAssertion for pre-bind (zero history) WALLET_DIRECT exit.
+type WalletExitAssertionResult struct {
+	WalletExitAssertion string    `json:"wallet_exit_assertion"`
+	WalletID            string    `json:"wallet_id"`
+	WalletProjectID     string    `json:"wallet_project_id"`
+	AuthProjectID       string    `json:"auth_project_id"`
+	Purpose             string    `json:"purpose"`
+	ExpiresAt           time.Time `json:"expires_at"`
+	Replayed            bool      `json:"replayed"`
+}
+
 // PaymentReadinessInput is POST /v1/wallets/{walletId}/payment-readiness.
 // IdempotencyKey must be CanonicalPaymentReadyKey(walletID, chainID, asset);
 // the SDK never invents one.
@@ -362,6 +383,11 @@ type createResourceControlAssertionRequestBody struct {
 	Resource       json.RawMessage `json:"resource"`
 	Grant          json.RawMessage `json:"grant"`
 	GrantLimits    json.RawMessage `json:"grant_limits"`
+}
+
+type createWalletExitAssertionRequestBody struct {
+	WalletID      string `json:"wallet_id"`
+	AuthProjectID string `json:"auth_project_id"`
 }
 
 type paymentReadinessRequestBody struct {
